@@ -1,0 +1,148 @@
+name: LayeredFS runtime trace
+on:
+  push:
+    branches: [diagnostics/layeredfs-runtime]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: flow
+          persist-credentials: false
+      - name: Fetch the exact upstream stand-in source
+        uses: actions/checkout@v4
+        with:
+          repository: Olmectron/kaihen
+          ref: 8a494bc4085c944c9e0830b0680aa241d825221a
+          path: kaihen
+          persist-credentials: false
+
+      - name: Add read-only startup measurements
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("kaihen/standin/source/standin.c")
+          s = p.read_text()
+          def replace_once(old, new):
+              global s
+              assert s.count(old) == 1, repr(old)
+              s = s.replace(old, new, 1)
+          # Reuse upstream's SD diagnostic writer, without selecting a DIAG
+          # mode (those modes change hook and save behaviour).
+          replace_once(
+              "#if defined(STANDIN_SDPROBE) || (defined(STANDIN_DIAG) && (STANDIN_DIAG == 4 || STANDIN_DIAG == 5))",
+              "#if 1 /* memory diagnostic: include reporting helpers */")
+          replace_once(
+              "#if defined(STANDIN_DIAG) && (STANDIN_DIAG == 4 || STANDIN_DIAG == 5)\n// (builds 4 and 5:",
+              "#if 1 /* memory diagnostic */\n// (builds 4 and 5:")
+          replace_once("static void diagMemory(", "__attribute__((unused)) static void diagMemory(")
+          helper = r'''
+          // Read-only snapshots. Record every result code, and full 64-bit
+          // byte counts as two hex words. Never change heap or policy.
+          static void memoryProbeInfo(const char* name, u32 type) {
+              u64 value = 0;
+              Result rc = svcGetInfo(&value, type, CUR_PROCESS_HANDLE, 0);
+              probeSay(name);
+              probeSay("\n");
+              probeHex("  result: ", rc);
+              if (R_SUCCEEDED(rc)) {
+                  probeHex("  high: ", (u32)(value >> 32));
+                  probeHex("  low: ", (u32)value);
+              }
+          }
+          static void memoryProbeSnapshot(const char* stage) {
+              probeSay(stage);
+              probeSay("\n");
+              memoryProbeInfo("program id", 18);
+              memoryProbeInfo("total application memory (bytes)", 6);
+              memoryProbeInfo("used application memory (bytes)", 7);
+              memoryProbeInfo("total system resource (bytes)", 16);
+              memoryProbeInfo("used system resource (bytes)", 17);
+              memoryProbeInfo("total memory without system resource (bytes)", 21);
+              memoryProbeInfo("used memory without system resource (bytes)", 22);
+              memoryProbeInfo("graphics resource total (bytes)", 31);
+              memoryProbeInfo("graphics resource used (bytes)", 32);
+          }
+          '''
+          marker = "/// rtld runs this (DT_INIT) after it relocated the game's modules, before the"
+          replace_once(marker, helper + "\n" + marker)
+          replace_once(
+              "    const int patched = install();\n",
+              """    probeSay("LayeredFS memory diagnostic v1\\n");
+              probeHex("game title high: ", (u32)(standinSaves.title >> 32));
+              probeHex("game title low: ", (u32)standinSaves.title);
+              probeHex("SD save redirection requested: ", standinSaves.dir[0] != 0);
+              memoryProbeSnapshot("stage 1: initializer entered, before diagnostic SD access");
+              const Result probe_rc = diagOpenSd();
+              probeHex("diagnostic SD open: ", probe_rc);
+              if (R_SUCCEEDED(probe_rc)) diagWrite("/nx2/standin-memory.txt");
+              const int patched = install();
+              probeHex("hook installation returned: ", (u32)patched);
+              memoryProbeSnapshot("stage 2: hook installation returned");
+              if (R_SUCCEEDED(probe_rc)) diagWrite("/nx2/standin-memory.txt");
+          """)
+          replace_once(
+              "    if (standinSaves.dir[0] && !patched) svcExitProcess();\n    savesOpen();",
+              """    if (standinSaves.dir[0] && !patched) {
+                  probeSay("STOP: original save protection will exit process\\n");
+                  if (R_SUCCEEDED(probe_rc)) {
+                      diagWrite("/nx2/standin-memory.txt");
+                      serviceClose(&diag_sd);
+                  }
+                  svcExitProcess();
+              }
+              savesOpen();
+              probeHex("save state: ", (u32)save_state);
+              memoryProbeSnapshot("stage 3: savesOpen returned");
+              if (R_SUCCEEDED(probe_rc)) {
+                  diagWrite("/nx2/standin-memory.txt");
+                  serviceClose(&diag_sd);
+              }""")
+          p.write_text(s)
+          PY
+          git -C kaihen diff --check
+          git -C kaihen diff -- standin/source/standin.c
+
+      - name: Add bounded runtime tracing
+        run: |
+          python3 flow/diagnostics/runtime_trace.py kaihen
+          git -C kaihen diff --check
+          git -C kaihen diff -- standin/source/standin.c standin/source/hooks.s
+
+      - name: Build the upstream devkit container
+        run: |
+          docker build -t ounce-devkit https://github.com/ouncebrew/ounce-devkit.git
+          docker run --rm ounce-devkit dkp-pacman -Q libounce ouncevk libkaihen
+
+      - name: Build only the instrumented stand-in
+        run: |
+          docker run --rm --entrypoint /bin/bash -v "$PWD/kaihen:/src" -w /src ounce-devkit -c 'make -C standin'
+          mkdir -p artifact
+          cp kaihen/standin/build/subsdk artifact/standin.nso
+          git -C kaihen diff -- standin/source/standin.c standin/source/hooks.s > artifact/source.patch
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct, hashlib, zlib
+          p = Path("artifact/standin.nso")
+          b = p.read_bytes()
+          assert b[:4] == b"NSO0" and len(b) < 65536
+          assert b"NX2STANDIN-SAC1\0" in b and b"NX2STANDIN-SAV1\0" in b
+          flags, textoff = struct.unpack_from("<II", b, 12)
+          assert not flags & 1 and struct.unpack_from("<I", b, textoff)[0] == 0x14000002
+          print(f"{len(b)} bytes, CRC32 {zlib.crc32(b):08x}")
+          Path("artifact/SHA256SUMS").write_text(hashlib.sha256(b).hexdigest() + "  standin.nso\n")
+          PY
+
+      - name: Upload diagnostic module and source patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: layeredfs-runtime-standin
+          path: artifact/
+          if-no-files-found: error
