@@ -437,6 +437,7 @@ static int mods_in(const char *home, const char *at, int by_path) {
 // own amount, which a number written here could make smaller.
 // (the graphics memory the game's options force, in bytes: written as it is, whatever the title's and the game's. 0: not forced)
 static u32 lfs_gpu_forced;
+static u32 lfs_srs_forced;  // diagnostic only; set for each LayeredFS launch
 static int npdm_made(const char *at, u64 donor, u64 run, u32 game_srs, u32 game_stack, int game_flags, u32 game_gpu) {
     static u8 d[0x10000];
     char p[128], to[300];
@@ -460,14 +461,15 @@ static int npdm_made(const char *at, u64 donor, u64 run, u32 game_srs, u32 game_
     memcpy(&srs, d + 0x14, 4), memcpy(&stack, d + 0x1C, 4), memcpy(&gpu, d + 0x10, 4);
     // (the game's options may force it: lfs_gpu_forced, any number, smaller than the title's too)
     const u32 want_gpu = lfs_gpu_forced ? lfs_gpu_forced : gpu && game_gpu > gpu ? game_gpu : gpu;
-    const u32 want_srs = game_srs > srs ? game_srs : srs, want_stack = game_stack > stack ? game_stack : stack;
+    const u32 want_srs = lfs_srs_forced ? lfs_srs_forced : (game_srs > srs ? game_srs : srs);
+    const u32 want_stack = game_stack > stack ? game_stack : stack;
     const int bits = game_flags >= 0 && !(game_flags & 1) && (d[0x0C] & 1);
     if (bits) {
         say("main.npdm: the title is 64-bit and the game 32-bit: its flags byte made the game's (%02x, was %02x)\n",
             (unsigned)game_flags & 0xFF, (unsigned)d[0x0C]);
         d[0x0C] = (u8)game_flags;
     }
-    if (want_srs == srs && want_stack == stack && want_gpu == gpu && !bits) {
+    if (want_srs == srs && want_stack == stack && want_gpu == gpu && !bits && !lfs_srs_forced) {
         say("main.npdm: the title's own fits the game (system resources %u KB, stack %u KB)\n", srs >> 10, stack >> 10);
         return !want32 || !(d[0x0C] & 1);
     }

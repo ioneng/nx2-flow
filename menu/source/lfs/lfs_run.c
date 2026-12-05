@@ -1000,7 +1000,15 @@ static int move_in(u64 folder_id, u64 donor, FlowState *s) {
     // removes it (stand_in_out))
     char ex[300];
     snprintf(ex, sizeof ex, "%s/exefs", at);
-    if (G->whole && game_srs_known && is_dir(ex)) {
+    // Isolated diagnostic: match the successful Direct session's system resources.
+    // Apply only to OOT running over Star Fox; leave every other title unchanged.
+    lfs_srs_forced = G->title == 0x0400486024dec000ULL &&
+                     donor == 0x0400e88025b1a000ULL ? (16u << 20) : 0;
+    const u32 staged_srs = lfs_srs_forced ? lfs_srs_forced : game_srs;
+    if (lfs_srs_forced)
+        say("DIAGNOSTIC: system resource target %u KB (game requests %u KB)\n",
+            (unsigned)(staged_srs >> 10), (unsigned)(game_srs >> 10));
+    if (G->whole && (game_srs_known || lfs_srs_forced) && is_dir(ex)) {
         DIR *d = opendir(ex);
         if (d) {
             struct dirent *e;
@@ -1010,9 +1018,10 @@ static int move_in(u64 folder_id, u64 donor, FlowState *s) {
             closedir(d);
         }
         char name[400];
-        snprintf(name, sizeof name, "%s/main.npdm.srs.%08x", ex, (unsigned)game_srs);
+        snprintf(name, sizeof name, "%s/main.npdm.srs.%08x", ex, (unsigned)staged_srs);
         FILE *mark = fopen(name, "w");
-        if (mark && !fclose(mark)) say("main.npdm's system resource size: the game's own, %u KB (served by the modified kaiHEN)\n", (unsigned)(game_srs >> 10));
+        if (mark && !fclose(mark)) say("main.npdm's system resource size: %s, %u KB (served by the modified kaiHEN)\n",
+                                     lfs_srs_forced ? "diagnostic override" : "the game's own", (unsigned)(staged_srs >> 10));
         else say("main.npdm's system resource size couldn't be set: the title's own is used\n");
     }
     // (kaiHEN 20261201's name for the whole-RomFS mark, romfs.replace: made anew in the title's place; put back takes it out)

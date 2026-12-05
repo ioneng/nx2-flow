@@ -1,0 +1,32 @@
+name: OOT system resource diagnostic
+on:
+  push:
+    branches: [diagnostics/oot-srs16]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build upstream devkit
+        run: |
+          docker build -t ounce-devkit https://github.com/ouncebrew/ounce-devkit.git
+          docker run --rm ounce-devkit dkp-pacman -Q libounce ouncevk libkaihen
+      - name: Build only the menu
+        run: |
+          docker run --rm --entrypoint /bin/bash -v "$PWD:/src" -w /src ounce-devkit -c 'make -C menu -j2 PYTHON=python3'
+          mkdir -p artifact
+          cp menu/out/nx2-flow.nro artifact/
+          (cd artifact && sha256sum nx2-flow.nro > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nx2-flow-oot-srs16
+          path: artifact/
+          if-no-files-found: error
