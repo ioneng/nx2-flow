@@ -41,20 +41,28 @@ r"""    const u64 tramp = (u64)(uintptr_t)standinTrampolines;
     }
 """)
 helper = r'''
-// Binary trace v1. Each little-endian 96-byte record has:
-// u32 magic ('NXTR'), sequence, svc, phase (0 entry, 1 return, 2 header),
-// u64 TLS address, u32 dropped, u32 reserved, u64 x0..x7.
-// Trace is bounded, non-blocking between callers, and flushed per record.
+// Binary trace v2: same 96-byte record layout, with extra phases.
+// 0: input regs, 1: output regs, 2: header, 3: combined result (input
+// x0..x3 then output x0..x3), 4: cumulative small allocation summary.
+// Slot zero is preserved; the remaining slots form a circular journal.
+#define TRACE_SLOTS 8192u
+#define TRACE_LARGE (1ull << 20)
 static Service trace_file;
 static u32 trace_ready, trace_lock, trace_seq, trace_dropped, trace_info_calls;
-static u64 trace_offset;
+static u64 trace_small_count[2], trace_small_bytes[2], trace_small_max[2], trace_failures;
 static void traceEvent(u32 n, u32 phase, const u64* r) {
     if (!__atomic_load_n(&trace_ready, __ATOMIC_ACQUIRE)) return;
-    if (__atomic_exchange_n(&trace_lock, 1, __ATOMIC_ACQUIRE)) {
-        __atomic_add_fetch(&trace_dropped, 1, __ATOMIC_RELAXED);
-        return;
+    // Critical records get bounded retries; summaries never wait.
+    const int critical = phase != 4;
+    u32 tries = 0;
+    while (__atomic_exchange_n(&trace_lock, 1, __ATOMIC_ACQUIRE)) {
+        if (!critical || ++tries >= 32) {
+            __atomic_add_fetch(&trace_dropped, 1, __ATOMIC_RELAXED);
+            return;
+        }
+        svcSleepThread(100000);
     }
-    if (trace_seq >= 256) goto done;
+    if (!__atomic_load_n(&trace_ready, __ATOMIC_ACQUIRE)) goto done;
     struct {
         u32 magic, seq, svc, phase;
         u64 thread;
@@ -67,20 +75,20 @@ static void traceEvent(u32 n, u32 phase, const u64* r) {
     // Preserve the game's IPC command buffer around our own FS request.
     u8 saved_tls[0x100];
     for (u32 i = 0; i < sizeof saved_tls; i++) saved_tls[i] = tls()[i];
+    const u32 slot = rec.seq == 0 ? 0 : 1 + (rec.seq - 1) % (TRACE_SLOTS - 1);
     const struct { u32 option, pad; s64 offset; u64 size; } write =
-        {FsWriteOption_Flush, 0, (s64)trace_offset, sizeof rec};
+        {FsWriteOption_Flush, 0, (s64)slot * sizeof rec, sizeof rec};
     Result rc = serviceDispatchIn(&trace_file, 1, write,
         .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In | SfBufferAttr_HipcMapTransferAllowsNonSecure},
         .buffers = {{&rec, sizeof rec}});
     for (u32 i = 0; i < sizeof saved_tls; i++) tls()[i] = saved_tls[i];
-    if (R_SUCCEEDED(rc)) trace_offset += sizeof rec;
-    else __atomic_store_n(&trace_ready, 0, __ATOMIC_RELEASE);
+    if (R_FAILED(rc)) __atomic_store_n(&trace_ready, 0, __ATOMIC_RELEASE);
 done:
     __atomic_store_n(&trace_lock, 0, __ATOMIC_RELEASE);
 }
 
 static Result traceOpen(void) {
-    static const char path[0x301] = "/nx2/standin-runtime.bin";
+    static const char path[0x301] = "/nx2/standin-runtime-v2.bin";
     const struct { u32 option; u64 size; } make = {0, 0};
     serviceDispatch(&diag_sd, 1, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},
         .buffers = {{path, sizeof path}});
@@ -92,12 +100,33 @@ static Result traceOpen(void) {
         .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In}, .buffers = {{path, sizeof path}},
         .out_num_objects = 1, .out_objects = &trace_file);
     if (R_SUCCEEDED(rc)) {
-        const u64 header[8] = {1, trace_counts[0], trace_counts[1], trace_counts[2],
-            trace_counts[3], trace_counts[4], standinSaves.title, 256};
+        const u64 header[8] = {2, trace_counts[0], trace_counts[1], trace_counts[2],
+            trace_counts[3], trace_counts[4], standinSaves.title, TRACE_SLOTS};
         __atomic_store_n(&trace_ready, 1, __ATOMIC_RELEASE);
         traceEvent(0, 2, header);
     }
     return rc;
+}
+
+static void traceSummary(u32 n, u64 size) {
+    const u32 k = n == 0x2c ? 0 : 1;
+    __atomic_add_fetch(&trace_small_bytes[k], size, __ATOMIC_RELAXED);
+    u64 prev = __atomic_load_n(&trace_small_max[k], __ATOMIC_RELAXED);
+    while (size > prev && !__atomic_compare_exchange_n(&trace_small_max[k], &prev, size,
+                0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    const u64 count = __atomic_add_fetch(&trace_small_count[k], 1, __ATOMIC_RELAXED);
+    if (count != 1 && (count & 127)) return;
+    const u64 summary[8] = {
+        __atomic_load_n(&trace_small_count[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&trace_small_bytes[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&trace_small_max[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&trace_small_count[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&trace_small_bytes[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&trace_small_max[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&trace_info_calls, __ATOMIC_RELAXED),
+        __atomic_load_n(&trace_failures, __ATOMIC_RELAXED)
+    };
+    traceEvent(n, 4, summary);
 }
 
 static int traceDispatch(u64* r, u32 n) {
@@ -105,9 +134,17 @@ static int traceDispatch(u64* r, u32 n) {
     case 0x01: case 0x04: case 0x2c: case 0x29: case 0x07: break;
     default: return 0;
     }
-    // GetInfo can dominate startup: limit it to the first 24 calls.
-    const int record = n != 0x29 || __atomic_fetch_add(&trace_info_calls, 1, __ATOMIC_RELAXED) < 24;
-    if (record) traceEvent(n, 0, r);
+    const int active = __atomic_load_n(&trace_ready, __ATOMIC_ACQUIRE);
+    const int mapping = n == 0x04 || n == 0x2c;
+    const u64 size = n == 0x2c ? r[1] : n == 0x04 ? r[2] : 0;
+    u64 original[4] = {r[0], r[1], r[2], r[3]};
+    // Always log heap / exit / large mapping entries before the kernel call.
+    // Successful GetInfo results are sampled, but errors are never filtered.
+    const int entry = active && (n == 0x01 || n == 0x07 ||
+                                 (mapping && size >= TRACE_LARGE));
+    const int sample = active && n == 0x29 &&
+        __atomic_fetch_add(&trace_info_calls, 1, __ATOMIC_RELAXED) < 24;
+    if (entry) traceEvent(n, 0, r);
     switch (n) {
     case 0x01: traceRaw01(r); break;
     case 0x04: traceRaw04(r); break;
@@ -115,7 +152,16 @@ static int traceDispatch(u64* r, u32 n) {
     case 0x29: traceRaw29(r); break;
     case 0x07: traceRaw07(r); break;
     }
-    if (record) traceEvent(n, 1, r);
+    if (active) {
+        const int failed = R_FAILED((Result)r[0]);
+        if (failed) __atomic_add_fetch(&trace_failures, 1, __ATOMIC_RELAXED);
+        if (failed || entry || sample) {
+            // A self-contained record even if its entry wasn't logged.
+            const u64 combined[8] = {original[0], original[1], original[2], original[3],
+                                     r[0], r[1], r[2], r[3]};
+            traceEvent(n, 3, combined);
+        } else if (mapping) traceSummary(n, size);
+    }
     return 1;
 }
 '''
