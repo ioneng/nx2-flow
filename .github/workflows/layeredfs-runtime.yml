@@ -1,4 +1,4 @@
-name: LayeredFS runtime trace v2
+name: LayeredFS runtime trace v3
 on:
   push:
     branches: [diagnostics/layeredfs-runtime]
@@ -113,6 +113,7 @@ jobs:
       - name: Add bounded runtime tracing
         run: |
           python3 flow/diagnostics/runtime_trace.py kaihen
+          python3 flow/diagnostics/ipc_trace_v3.py kaihen
           git -C kaihen diff --check
           git -C kaihen diff -- standin/source/standin.c standin/source/hooks.s
 
@@ -126,8 +127,8 @@ jobs:
           docker run --rm --entrypoint /bin/bash -v "$PWD/kaihen:/src" -w /src ounce-devkit -c 'make -C standin'
           mkdir -p artifact
           cp kaihen/standin/build/subsdk artifact/standin.nso
-          cp flow/diagnostics/decode_runtime_v2.py artifact/
-          python3 -m py_compile artifact/decode_runtime_v2.py
+          cp flow/diagnostics/decode_runtime_v3.py artifact/
+          python3 -m py_compile artifact/decode_runtime_v3.py
           rm -rf artifact/__pycache__
           git -C kaihen diff -- standin/source/standin.c standin/source/hooks.s > artifact/source.patch
           python3 - <<'PY'
@@ -146,6 +147,6 @@ jobs:
       - name: Upload diagnostic module and source patch
         uses: actions/upload-artifact@v4
         with:
-          name: layeredfs-runtime-v2-standin
+          name: layeredfs-runtime-v3-standin
           path: artifact/
           if-no-files-found: error
