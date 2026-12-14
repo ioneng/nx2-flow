@@ -86,6 +86,89 @@ static int same8(const char* a, const volatile char* b) {
     return 1;
 }
 
+// ---- the game's added content (its DLC) on the SD card ---------------------
+// A game asks aoc:u which added contents it has (how many, their indexes, the
+// base their ids count from), then opens each one's RomFS with fsp-srv's
+// OpenDataStorageByDataId. Run in another title's place it would get that
+// title's, or none. With a list written here by the tool that installs the
+// module (standinAoc: a folder of the SD card, and the ids), aoc:u is the
+// module's own and answers with that list, and a storage asked for one of
+// those ids is the module's, read from "<dir>/<id>.bin" on the card (an image
+// of the added content's RomFS) through HEN's file system (savesOpen).
+#define AOC_MOST 64
+__attribute__((used, visibility("hidden"))) volatile struct {
+    char magic[16];
+    char dir[0x200];  // an SD path, without "sdmc:"
+    u32 count;
+    u32 reserved;
+    u64 ids[AOC_MOST];
+} standinAoc = {"NX2STANDIN-AOC1", {0}, 0, 0, {0}};
+
+static u32 aocCount(void) {
+    return standinAoc.dir[0] ? (standinAoc.count < AOC_MOST ? standinAoc.count : AOC_MOST) : 0;
+}
+/// Whether the added content of this id is one of the list.
+static int aocHas(u64 id) {
+    for (u32 k = 0; k < aocCount(); k++)
+        if (standinAoc.ids[k] == id) return 1;
+    return 0;
+}
+// ---- what the module saw, in a log on the card -----------------------------
+// The services the game asked SM for and what SM said, the requests the
+// module answered, its added content's, and every wait without end on the
+// module's handles (which never signal: a game waiting so is held for good).
+// Written to standinLog.path, an SD file the installing tool names.
+// logFlush writes it with the thread's message buffer, kept aside meanwhile
+// and put back: it may be called anywhere, even with an answer in it.
+__attribute__((used, visibility("hidden"))) volatile struct {
+    char magic[16];
+    char path[0x200];  // an SD path, without "sdmc:"
+} standinLog = {"NX2STANDIN-LOG1", {0}};
+static void logSay(const char* s);
+static void logHex(u64 v);
+static void logFlush(void);
+
+/// A request to the module's aoc:u (its first object, IAddOnContentManager),
+/// answered from the list: 1 when it is (out0 and out1, the words the answer
+/// carries), 0 for the rest (objects, events: as any stood-in service's).
+/// m: the request; q: its "SFCI".
+static int aocAnswer(u8* m, const u8* q, u32 cmd, u32* out0, u32* out1) {
+    static u8 told[512];
+    const u32 count = aocCount();
+    const u64 base = count ? standinAoc.ids[0] & ~0xFFFull : 0;
+    int handled = 1;
+    switch (cmd) {
+    case 0: case 2:  // CountAddOnContent(ByApplicationId)
+        *out0 = count;
+        break;
+    case 1: case 3: {  // ListAddOnContent(ByApplicationId): from, how many; the indexes into a buffer
+        const u32 from = q ? rd32(q + 16) : 0, most = q ? rd32(q + 20) : 0;
+        const HipcParsedRequest req = hipcParseRequest(m);
+        u32* to = req.meta.num_recv_buffers ? (u32*)hipcGetBufferAddress(&req.data.recv_buffers[0]) : 0;
+        const u64 room = req.meta.num_recv_buffers ? hipcGetBufferSize(&req.data.recv_buffers[0]) / 4 : 0;
+        u32 n = 0;
+        for (u32 k = from; to && k < count && n < most && n < room; k++) to[n++] = (u32)(standinAoc.ids[k] & 0xFFF);
+        *out0 = n;
+        break;
+    }
+    case 4: case 5:  // GetAddOnContentBaseId(ByApplicationId)
+        *out0 = (u32)base, *out1 = (u32)(base >> 32);
+        break;
+    case 6: case 7: case 11: case 12: case 50:  // Prepare, NotifyMount, NotifyUnmount, CheckAddOnContentMountStatus: done
+    case 9:  // GetAddOnContentLostErrorCode: none
+        break;
+    default:
+        handled = 0;
+    }
+    if (told[cmd & 511] < 3) {  // (each command told a few times: some games ask every frame)
+        told[cmd & 511]++;
+        logSay("aoc:u command "), logHex(cmd);
+        logSay(handled ? ": answered from the list, " : ": answered as a stood-in service's (nothing), ");
+        logHex((u64)*out1 << 32 | *out0), logSay("\n");
+    }
+    return handled;
+}
+
 // ---- the module's sessions ------------------------------------------------
 
 /// A handle of the module's: a bit set that no kernel handle has.
@@ -226,7 +309,12 @@ static u32 standinAnswer(u8* m, u32 h) {
     const u32 cmd = q ? rd32(q + 8) : tipc ? type - 16 : ~0u;
     if (type == 2 || type == 15) return 0xF601;  // closed
     u32 copy = 0, move = 0, word = 0, object = 0, result = 0, out0 = 0, out1 = 0;
-    const int plain = !control && stoodPlain(service, cmd, &out0, &out1);
+    int plain = !control && stoodPlain(service, cmd, &out0, &out1);
+    if (!control && !plain && aocCount() && starts(service, "aoc:")) {
+        // (its first object: the session SM gave, or the domain's first; the module's objects of it answer as any service's)
+        const u8* dom = domain && q && q - m >= 16 ? q - 16 : 0;
+        if (dom ? rd32(dom + 4) == 0x100 : kind == 'n') plain = aocAnswer(m, q, cmd, &out0, &out1);
+    }
     if (control) {
         if (cmd == 0) word = 0x100, stoodSet(h, 'd', index);
         else if (cmd == 1 || cmd == 2 || cmd == 4) move = stoodHandle();
@@ -251,6 +339,14 @@ static u32 standinAnswer(u8* m, u32 h) {
     }
     if (copy) stoodSet(copy, 's', index);
     if (move) stoodSet(move, control ? (domain ? 'd' : 'n') : 's', index);
+    static u8 told[STOOD][64];
+    if (!control && told[index][cmd & 63] < 2) {
+        told[index][cmd & 63]++;
+        logSay("  "), logSay(service), logSay(" command "), logHex(cmd), logSay(copy || move ? ": answered with a handle\n" :
+                                                                           object ? ": answered with an object\n" :
+                                                                           plain ? ": answered with numbers\n" : ": answered done\n");
+    }
+    logFlush();  // (the request read, the answer not yet written)
     zero(m, 0x100);
     u32 o = 8;
     if (copy || move) {
@@ -272,6 +368,9 @@ static u32 standinAnswer(u8* m, u32 h) {
     return 0;
 }
 
+static void saveAnswerPlain(u8* m, u32 result, u32 session);
+static void saveAnswerDomain(u8* m, u32 result, const u8* raw, u32 raw_size, u32 object);
+
 /// A request sent to the kernel. When it asked SM for a service (in either
 /// form) and SM refused it, the answer is made over into a session of the
 /// module's, if the service is one to stand in for.
@@ -287,14 +386,56 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
         asks = 1;
         for (u32 k = 0; k < 8; k++) name[k] = (char)q[16 + k];
     }
+    // (the request's command and domain object, kept for the log: the answer takes the message's place)
+    const u32 cmd = q ? rd32(q + 8) : type >= 16 ? type - 16 : ~0u;
+    const u32 object = q && q - m >= 16 && (q[-16] == 1) ? rd32(q - 12) : 0;
     const u32 rc = user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
-    if (rc || !asks) return rc;
+    if (rc) return rc;
     const u8* answer = payload(m, "SFCO");
     const u32 said = q ? (answer ? rd32(answer + 8) : 0) : shortResult(m);
-    if (said != 0x1015) return rc;
+    // (every request the system refused, of any session: what a game that ends with a result of another service asked)
+    static u32 refused_told;
+    if (said && !(asks && said == 0x1015) && (q || type >= 16) && refused_told < 96) {
+        refused_told++;
+        logSay("refused: session "), logHex(h);
+        if (object) logSay(" object "), logHex(object);
+        logSay(" command "), logHex(cmd), logSay(": "), logHex(said);
+        // (as the console shows it: 2000 + the module, then the description, four digits)
+        const u32 module = 2000 + (said & 0x1FF), desc = said >> 9 & 0x1FFF;
+        char code[11] = {(char)('0' + module / 1000 % 10), (char)('0' + module / 100 % 10), (char)('0' + module / 10 % 10),
+                         (char)('0' + module % 10), '-', (char)('0' + desc / 1000 % 10), (char)('0' + desc / 100 % 10),
+                         (char)('0' + desc / 10 % 10), (char)('0' + desc % 10), 0, 0};
+        logSay(" ("), logSay(code), logSay(")\n");
+        logFlush();
+    }
+    // A game may ask AM how much its user played some titles (IApplicationFunctions' QueryApplicationPlayStatistics, 110,
+    // and ...ByUid, 111) only of those the running title's control data names. Run in another title's place, it is refused
+    // (2128-0500) for the titles the game names, and a game that doesn't expect that ends (a Switch 2 Edition asking of its
+    // Switch 1 game). Answered instead as the system does for titles never played: done, no statistics.
+    if (said == 0x3E880 && q && (cmd == 110 || cmd == 111)) {
+        static const u8 none[4] = {0};
+        if (object) saveAnswerDomain(m, 0, none, 4, 0);
+        else saveAnswerPlain(m, 0, 0), put32(m + 4, 7);  // (the count of statistics after the result: 0)
+        logSay("  answered instead: done, no play statistics\n");
+        logFlush();
+        return rc;
+    }
+    if (!asks) return rc;
+    int printable = name[0] != 0;
+    for (u32 k = 0; k < 8 && name[k]; k++) printable &= name[k] >= 0x20 && name[k] < 0x7F;
+    static u32 asked_told;
+    if (printable && asked_told < 160) {
+        asked_told++;
+        logSay("service "), logSay(name), logSay(": SM said "), logHex(said);
+        logSay(said == 0x1015 ? " (not allowed)\n" : "\n");
+        logFlush();
+    }
+    // (aoc:u, with added content on the card: the module's own, whatever SM said; the session SM gave closed)
+    const int aoc = aocCount() && name[0] == 'a' && name[1] == 'o' && name[2] == 'c' && name[3] == ':';
+    if (!aoc && said != 0x1015) return rc;
     for (u32 k = 0; k < 8; k++)
         if (name[k] && (name[k] < 0x20 || name[k] >= 0x7F)) return rc;
-    if (!name[0] || neverStood(name) || otherFormLikely(name)) return rc;
+    if (!name[0] || (!aoc && (neverStood(name) || otherFormLikely(name)))) return rc;
 
     u32 index = __atomic_load_n(&stood_count, __ATOMIC_RELAXED);
     int claimed = 0;
@@ -305,7 +446,17 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
         }
     }
     if (!claimed) return rc;
+    if (aoc) {
+        if (!said && (rd32(m + 4) >> 31)) {
+            const u32 d = rd32(m + 8);
+            const u32 at = 12 + ((d & 1) ? 8 : 0) + 4 * (d >> 1 & 15);
+            if (d >> 5 & 15) svcCloseHandle(rd32(m + at));
+        }
+        logSay("aoc service asked: "), logSay(name), logSay(", SM said "), logHex(said), logSay(": the module's own\n");
+        logFlush();  // (SM's answer read: the module's is written next)
+    }
     for (u32 k = 0; k < 9; k++) stood[index].name[k] = name[k];
+    logSay("  "), logSay(stood[index].name), logSay(": the module stands in for it\n");
     const u32 mine = stoodHandle();
     stoodSet(mine, 'n', index);
     // SM's answer as the SDK asked: a handle, and "done".
@@ -355,7 +506,7 @@ __attribute__((used, visibility("hidden"))) volatile struct {
 #define SAVE_NONE 0x7D402u  // 2002-1002, the file system's "not there"
 #define SFCI 0x49434653u
 #define SFCO 0x4F434653u
-enum { SaveFree, SaveFs, SaveObject };
+enum { SaveFree, SaveFs, SaveObject, SaveStorage };  // (SaveStorage: an added content's, real its image's file: aocStorage)
 static struct {
     u8 kind;
     u8 user;
@@ -368,6 +519,7 @@ static struct {
 } save_users[SAVE_USERS];
 static u32 save_user_count;
 static Handle save_sd;  // the SD card's file system
+static int sd_open;     // save_sd is open (for the saves, the added content, or both)
 static int save_state;  // 0: no folder set; 1: served; 2: a folder set, and the card not reached
 static u8 save_lock;
 
@@ -602,13 +754,220 @@ __attribute__((noinline)) static u32 saveSession(u8* m, u64 size, int user_buffe
     return saveSend(m, size, save_sd, user_buffer);
 }
 
+// ---- the added content's storages, and the log -----------------------------
+
+static char stand_log[8192];
+static u32 stand_log_used, stand_log_written;
+
+static void logSay(const char* s) {
+    saveTake();
+    for (; *s && stand_log_used < sizeof stand_log - 1; s++) stand_log[stand_log_used++] = *s;
+    saveGive();
+}
+static void logHex(u64 v) {
+    char text[19] = "0x";
+    int n = 2, on = 0;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        const u32 digit = (u32)(v >> shift) & 15;
+        if (digit || on || !shift) text[n++] = "0123456789abcdef"[digit], on = 1;
+    }
+    text[n] = 0;
+    logSay(text);
+}
+
+/// "<the added content's folder>/<name>" for the card's file system.
+static void aocPath(char* p, const char* name) {
+    u32 n = 0;
+    for (; standinAoc.dir[n] && n < 0x200 - 1; n++) p[n] = standinAoc.dir[n];
+    p[n++] = '/';
+    for (; *name && n < 0x300; name++) p[n++] = *name;
+    for (u32 k = n; k < 0x301; k++) p[k] = 0;
+}
+
+/// A file of the card opened (mode: 1 read, 6 write and grow); its handle, or 0.
+static Handle aocOpen(const char* path, u32 mode) {
+    Service sd, file;
+    serviceCreate(&sd, save_sd);
+    const Result rc = serviceDispatchIn(&sd, 8, mode, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},
+                                        .buffers = {{path, 0x301}}, .out_num_objects = 1, .out_objects = &file);
+    return R_SUCCEEDED(rc) ? file.session : 0;
+}
+
+static void logWrite(void);
+/// What is new in the log written to standinLog.path, the thread's message
+/// buffer kept as it was.
+static void logFlush(void) {
+    if (!sd_open || !standinLog.path[0] || stand_log_written == stand_log_used) return;
+    u8 kept[0x100];
+    u8* m = tls();
+    for (u32 k = 0; k < sizeof kept; k++) kept[k] = m[k];
+    logWrite();
+    for (u32 k = 0; k < sizeof kept; k++) m[k] = kept[k];
+}
+__attribute__((noinline)) static void logWrite(void) {
+    char p[0x301];
+    u32 n = 0;
+    for (; standinLog.path[n] && n < 0x200 - 1; n++) p[n] = standinLog.path[n];
+    for (u32 k = n; k < sizeof p; k++) p[k] = 0;
+    Service sd, file;
+    serviceCreate(&sd, save_sd);
+    if (!stand_log_written) {  // (the first time: the file made anew)
+        serviceDispatch(&sd, 1, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In}, .buffers = {{p, sizeof p}});
+        const struct { u32 option, pad; s64 size; } made = {0, 0, 0};
+        serviceDispatchIn(&sd, 0, made, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In}, .buffers = {{p, sizeof p}});
+    }
+    const Handle h = aocOpen(p, 6);
+    if (!h) return;
+    serviceCreate(&file, h);
+    saveTake();
+    const u32 from = stand_log_written, to = stand_log_used;
+    saveGive();
+    const struct { u32 option, pad; s64 offset; u64 size; } in = {0, 0, from, to - from};
+    if (R_SUCCEEDED(serviceDispatchIn(&file, 1, in,
+                                      .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In | SfBufferAttr_HipcMapTransferAllowsNonSecure},
+                                      .buffers = {{stand_log + from, to - from}})))
+        stand_log_written = to;
+    svcCloseHandle(h);
+}
+
+/// The buffer a request reads into: its first buffer of the mapped kind, else
+/// its first of the pointer kind (where the receive list is, when the SDK says).
+static void* aocBuffer(const u8* m, const HipcParsedRequest* req, u64* size) {
+    if (req->meta.num_recv_buffers) {
+        void* at = hipcGetBufferAddress(&req->data.recv_buffers[0]);
+        *size = hipcGetBufferSize(&req->data.recv_buffers[0]);
+        if (at && *size) return at;
+    }
+    if (req->meta.num_recv_statics && req->meta.num_recv_statics != HIPC_AUTO_RECV_STATIC) {
+        const u32 list_at = rd32(m + 4) >> 20 & 0x7FF;
+        const HipcRecvListEntry* e = list_at ? (const HipcRecvListEntry*)(m + 4 * list_at) : req->data.recv_list;
+        if (e) {
+            *size = e->size;
+            return (void*)(uintptr_t)(e->address_low | (u64)e->address_high << 32);
+        }
+    }
+    *size = 0;
+    return 0;
+}
+
+/// A request to an added content's storage (IStorage), answered from its
+/// image's file on the card: Read (0) and GetSize (4) are the file's (its Read
+/// takes an option word before the storage's offset and size); Flush (2) and
+/// OperateRange (5) are done with nothing; the rest is refused, the storage
+/// being read-only. raw: the request's arguments; out: what the answer
+/// carries, *out_size its size. Uses the thread's message buffer: the request
+/// is read first.
+__attribute__((noinline)) static u32 aocStorage(const u8* m, const HipcParsedRequest* req, Handle real, u32 cmd, const u8* raw, u8* out,
+                                                u32* out_size) {
+    static u8 told;
+    *out_size = 0;
+    Service file;
+    serviceCreate(&file, real);
+    if (cmd == 0) {
+        const u64 offset = rd64(raw), size = rd64(raw + 8);
+        u64 room = 0;
+        void* to = aocBuffer(m, req, &room);
+        if (!to || room < size) {
+            logSay("a storage's Read with no buffer for it\n"), logFlush();
+            return 0x2EE202;  // (2002-6001, as the file system says of an invalid argument)
+        }
+        const struct { u32 option, pad; s64 offset; u64 size; } in = {0, 0, (s64)offset, size};
+        u64 got = 0;
+        const Result rc = serviceDispatchInOut(&file, 0, in, got,
+                                               .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out | SfBufferAttr_HipcMapTransferAllowsNonSecure},
+                                               .buffers = {{to, size}});
+        if (told < 2 || R_FAILED(rc) || got != size) {
+            if (told < 2) told++;
+            logSay("a storage's Read at "), logHex(offset), logSay(", "), logHex(size), logSay(" bytes: "), logHex(rc);
+            logSay(", "), logHex(got), logSay(" read\n"), logFlush();
+        }
+        if (R_SUCCEEDED(rc) && got < size) {  // (past the image's end: nothing, as a storage reads)
+            u8* rest = (u8*)to + got;
+            for (u64 k = 0; k < size - got; k++) rest[k] = 0;
+        }
+        return rc;
+    }
+    if (cmd == 4) {
+        u64 size = 0;
+        const Result rc = serviceDispatchOut(&file, 4, size);
+        for (u32 k = 0; k < 8; k++) out[k] = (u8)(size >> 8 * k);
+        *out_size = 8;
+        return rc;
+    }
+    if (cmd == 2) return 0;
+    if (cmd == 5) {  // (QueryRange and the like: nothing to say of the range)
+        for (u32 k = 0; k < 0x40; k++) out[k] = 0;
+        *out_size = 0x40;
+        return 0;
+    }
+    logSay("a storage's command "), logHex(cmd), logSay(": refused\n"), logFlush();
+    return 0x2EE202;
+}
+
+/// A storage asked of fsp-srv by its data id (OpenDataStorageByDataId, 202:
+/// the storage's kind, then the id): when the id is one of the added contents,
+/// its image opened; the slot it is in, -1 when it isn't one of them (the
+/// request goes to fsp-srv), or -2 when its image couldn't be opened.
+static int aocOpenStorage(u64 id) {
+    if (!aocHas(id)) return -1;
+    char name[24];
+    for (int k = 0; k < 16; k++) name[k] = "0123456789abcdef"[(id >> (60 - 4 * k)) & 15];
+    name[16] = '.', name[17] = 'b', name[18] = 'i', name[19] = 'n', name[20] = 0;
+    char p[0x301];
+    aocPath(p, name);
+    const Handle h = sd_open ? aocOpen(p, 1) : 0;
+    const int slot = h ? saveSlot(SaveStorage, 0, h) : -1;
+    if (h && slot < 0) svcCloseHandle(h);
+    logSay("OpenDataStorageByDataId "), logHex(id), logSay(slot >= 0 ? ": served from the card\n" : ": its image couldn't be opened\n");
+    logFlush();
+    return slot >= 0 ? slot : -2;
+}
+
+/// A request to an added content's storage as a session of its own.
+__attribute__((noinline)) static u32 aocSession(u8* m, u64 size, int user_buffer, u32 at) {
+    HipcParsedRequest req = hipcParseRequest(m);
+    const u8* d = saveData(m, &req);
+    const u8* limit = m + (user_buffer ? size : 0x100);
+    const u32 cmd = d + 16 <= limit && rd32(d) == SFCI ? rd32(d + 8) : ~0u;
+    if (req.meta.type == 5 || req.meta.type == 7) {
+        if (cmd == 3) return saveSend(m, size, save_slots[at].real, user_buffer);  // (how large a buffer: the file's to say)
+        saveAnswerPlain(m, SAVE_NONE, 0);
+        return 0;
+    }
+    u8 raw[16] = {0}, out[0x40];
+    for (u32 k = 0; k < 16 && d + 16 + k < limit; k++) raw[k] = d[16 + k];
+    u32 out_size = 0;
+    const u32 result = aocStorage(m, &req, save_slots[at].real, cmd, raw, out, &out_size);
+    saveAnswerPlain(m, result, 0);
+    if (out_size) {  // (what the answer carries, after its result)
+        for (u32 k = 0; k < out_size; k++) m[32 + k] = out[k];
+        put32(m + 4, 6 + out_size / 4);
+    }
+    return 0;
+}
+
+/// A request to an added content's storage, an object in the game's fsp-srv domain.
+__attribute__((noinline)) static u32 aocDomain(u8* m, const HipcParsedRequest* req, const u8* d, const u8* end, u32 at) {
+    const u32 cmd = rd32(d + 24);
+    u8 raw[16] = {0}, out[0x40];
+    for (u32 k = 0; k < 16 && d + 32 + k < end; k++) raw[k] = d[32 + k];
+    u32 out_size = 0;
+    const u32 result = aocStorage(m, req, save_slots[at].real, cmd, raw, out, &out_size);
+    saveAnswerDomain(m, result, out, out_size, 0);
+    return 0;
+}
+
 /// A request the SDK sends, looked at for the saves. 1: answered here (*out is
 /// what the system call returns); 0: not the module's.
 __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_buffer, u32* out) {
-    if (!save_state) return 0;
+    if (!save_state && !aocCount()) return 0;
     const u32 type = rd32(m) & 0xFFFF;
-    if (SAVE_HANDLE(h)) {  // the save's file system, as a session of its own
+    if (SAVE_HANDLE(h)) {  // the save's file system, or an added content's storage, as a session of its own
         const u32 at = h & 0xFFFF;
+        if (type != 2 && at < SAVE_SLOTS && save_slots[at].kind == SaveStorage) {
+            *out = aocSession(m, size, user_buffer, at);
+            return 1;
+        }
         if (type == 2 || at >= SAVE_SLOTS || save_slots[at].kind != SaveFs) {
             *out = 0xF601;
             return 1;
@@ -626,6 +985,15 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
     u64 lo, hi;
     if (rd32(d) == SFCI) {  // no domain
         const u32 cmd = rd32(d + 8);
+        if (cmd == 202 && bare && d + 32 <= end && aocCount()) {  // OpenDataStorageByDataId: the kind, then the id
+            const int slot = aocOpenStorage(rd64(d + 24));
+            if (slot == -1) return 0;
+            if (slot < 0) saveAnswerPlain(m, SAVE_NONE, 0);
+            else saveAnswerPlain(m, 0, 0x50000000u | (u32)slot);
+            *out = 0;
+            return 1;
+        }
+        if (!save_state) return 0;
         if ((cmd != 51 && cmd != 53) || !bare || d + 16 + 0x48 > end || d + 16 + 0x48 + 16 < end || !saveAsked(d + 16, &lo, &hi)) return 0;
         const int user = save_state == 1 ? saveUser(lo, hi) : -1;
         const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
@@ -642,7 +1010,7 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
             const Handle real = save_slots[at].real;
             save_slots[at].kind = SaveFree;
             saveGive();
-            if (kind == SaveObject) svcCloseHandle(real);
+            if (kind == SaveObject || kind == SaveStorage) svcCloseHandle(real);
         }
         zero(m, 0x100);
         *out = 0;
@@ -651,10 +1019,21 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
     if (d[0] != 1 || d + 32 > end || rd32(d + 16) != SFCI) return 0;
     const u32 object = rd32(d + 4);
     if (SAVE_OBJECT(object)) {
-        *out = saveDomain(m, size, user_buffer, &req, d, object);
+        const u32 at = object & 0xFFFF;
+        *out = at < SAVE_SLOTS && save_slots[at].kind == SaveStorage ? aocDomain(m, &req, d, end, at)
+                                                                     : saveDomain(m, size, user_buffer, &req, d, object);
         return 1;
     }
     const u32 cmd = rd32(d + 24);
+    if (cmd == 202 && bare && !d[1] && d + 48 <= end && aocCount()) {  // OpenDataStorageByDataId, in a domain
+        const int slot = aocOpenStorage(rd64(d + 40));
+        if (slot == -1) return 0;
+        if (slot < 0) saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
+        else saveAnswerDomain(m, 0, 0, 0, 0x4E580000u | (u32)slot);
+        *out = 0;
+        return 1;
+    }
+    if (!save_state) return 0;
     // (in a domain: no object brought, and the header's own count of what follows it: the request's 16 bytes and the 0x48)
     if ((cmd != 51 && cmd != 53) || !bare || d[1] || (d[2] | d[3] << 8) != 0x58 || d + 32 + 0x48 > end || !saveAsked(d + 32, &lo, &hi)) return 0;
     const int user = save_state == 1 ? saveUser(lo, hi) : -1;
@@ -737,8 +1116,11 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
             const u32 at = (u32)r[0] & 0xFFFF;
             if (at < SAVE_SLOTS) {
                 saveTake();
-                if (save_slots[at].kind == SaveFs) save_slots[at].kind = SaveFree;
+                const u8 kind = save_slots[at].kind;
+                const Handle real = save_slots[at].real;
+                if (kind == SaveFs || kind == SaveStorage) save_slots[at].kind = SaveFree;
                 saveGive();
+                if (kind == SaveStorage) svcCloseHandle(real);
             }
             r[0] = 0;
             return;
@@ -762,6 +1144,23 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
             }
         }
         s32 index = -1;
+        if (mine && r[3] == ~0ull) {  // (no end: told once for each set of the module's handles)
+            static u32 told_sets[32], told_n;
+            u32 key = (u32)count * 2654435761u;
+            for (s32 k = 0; k < count; k++)
+                if (STOOD_HANDLE(all[k])) key ^= (u32)stood_of[all[k] & 1023].index * 40503u + (u32)k;
+            u32 seen = 0;
+            for (u32 k = 0; k < told_n && !seen; k++) seen = told_sets[k] == key;
+            if (!seen && told_n < 32) {
+                told_sets[told_n++] = key;
+                logSay(used ? "a wait without end on the module's handles and " : "A WAIT WITHOUT END ON THE MODULE'S HANDLES ALONE (held for good), ");
+                logHex(used), logSay(" of the kernel's; the module's are of:");
+                for (s32 k = 0; k < count; k++)
+                    if (STOOD_HANDLE(all[k])) logSay(" "), logSay(stood[stood_of[all[k] & 1023].index % STOOD].name);
+                logSay("\n");
+            }
+        }
+        logFlush();  // (a wait: the message buffer holds nothing)
         if (!mine) {
             r[0] = svcWaitSynchronization(&index, (const Handle*)all, count, r[3]);
             r[1] = (u64)(s64)index;
@@ -906,8 +1305,9 @@ static int install(void) {
 /// The SD card opened for the saves, when the installing tool set their
 /// folder: through RO and HEN, as a game's description has no SD permission.
 static void savesOpen(void) {
-    if (!standinSaves.dir[0]) return;
-    save_state = 2;
+    const int saves = standinSaves.dir[0] != 0;
+    if (!saves && !aocCount() && !standinLog.path[0]) return;
+    if (saves) save_state = 2;
     Service ro = {0}, hen = {0}, root = {0}, sd = {0};
     if (R_FAILED(openRo(&ro))) return;
     if (R_FAILED(kaihenAttachProcess(&ro))) {
@@ -926,6 +1326,12 @@ static void savesOpen(void) {
     serviceClose(&root);
     if (R_FAILED(rc)) return;
     save_sd = sd.session;
+    sd_open = 1;
+    logSay("nx2-flow's stand-in: started; saves from the card: "), logSay(saves ? "yes" : "no");
+    logSay(", added contents: "), logHex(aocCount());
+    if (aocCount()) logSay(", from "), logHex(standinAoc.ids[0]);
+    logSay("\n"), logFlush();
+    if (!saves) return;
     save_state = 1;
     char dir[sizeof standinSaves.dir];
     for (u32 k = 0; k < sizeof dir; k++) dir[k] = standinSaves.dir[k];
