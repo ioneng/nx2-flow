@@ -119,10 +119,54 @@ jobs:
           git -C kaihen diff --check
           git -C kaihen diff -- standin/source/standin.c standin/source/hooks.s
 
-      - name: Build the upstream devkit container
+      - name: Fetch upstream devkit build context
+        uses: actions/checkout@v4
+        with:
+          repository: ouncebrew/ounce-devkit
+          path: ounce-devkit
+          persist-credentials: false
+
+      - name: Identify upstream toolchain version
+        id: devkit
         run: |
-          docker build -t ounce-devkit https://github.com/ouncebrew/ounce-devkit.git
+          set -euo pipefail
+          commit="$(git -C ounce-devkit rev-parse HEAD)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "ounce-devkit commit: $commit" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore complete devkit image
+        id: devkit-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .toolchain-cache/ounce-devkit.tar.gz
+          key: ounce-devkit-image-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.devkit.outputs.commit }}
+
+      - name: Load cached devkit or build on cache miss
+        env:
+          CACHE_HIT: ${{ steps.devkit-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [[ "$CACHE_HIT" == "true" ]]; then
+            gzip -dc .toolchain-cache/ounce-devkit.tar.gz | docker load
+            echo "Toolchain cache: hit" >> "$GITHUB_STEP_SUMMARY"
+          else
+            docker build -t ounce-devkit ounce-devkit
+            echo "Toolchain cache: miss; rebuilt image" >> "$GITHUB_STEP_SUMMARY"
+          fi
           docker run --rm ounce-devkit dkp-pacman -Q libounce ouncevk libkaihen
+          docker run --rm ounce-devkit /opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc --version
+          if [[ "$CACHE_HIT" != "true" ]]; then
+            mkdir -p .toolchain-cache
+            docker save ounce-devkit | gzip -1 > .toolchain-cache/ounce-devkit.tar.gz
+            du -h .toolchain-cache/ounce-devkit.tar.gz
+          fi
+
+      - name: Save verified devkit image
+        if: steps.devkit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .toolchain-cache/ounce-devkit.tar.gz
+          key: ${{ steps.devkit-cache.outputs.cache-primary-key }}
 
       - name: Build only the instrumented stand-in
         run: |
