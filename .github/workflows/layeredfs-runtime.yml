@@ -1,4 +1,4 @@
-name: LayeredFS runtime trace v5
+name: LayeredFS runtime trace v6
 on:
   push:
     branches: [diagnostics/layeredfs-runtime]
@@ -116,6 +116,7 @@ jobs:
           python3 flow/diagnostics/ipc_trace_v3.py kaihen
           python3 flow/diagnostics/panic_trace_v4.py kaihen
           python3 flow/diagnostics/filesystem_trace_v5.py kaihen
+          python3 flow/diagnostics/filesystem_trace_v6.py kaihen
           git -C kaihen diff --check
           git -C kaihen diff -- standin/source/standin.c standin/source/hooks.s
 
@@ -173,8 +174,8 @@ jobs:
           docker run --rm --entrypoint /bin/bash -v "$PWD/kaihen:/src" -w /src ounce-devkit -c 'make -C standin'
           mkdir -p artifact
           cp kaihen/standin/build/subsdk artifact/standin.nso
-          cp flow/diagnostics/decode_runtime_v5.py artifact/
-          python3 -m py_compile artifact/decode_runtime_v5.py
+          cp flow/diagnostics/decode_runtime_v6.py artifact/
+          python3 -m py_compile artifact/decode_runtime_v6.py
           rm -rf artifact/__pycache__
           git -C kaihen diff -- standin/source/standin.c standin/source/hooks.s > artifact/source.patch
           python3 - <<'PY'
@@ -193,7 +194,7 @@ jobs:
       - name: Upload diagnostic module and source patch
         uses: actions/upload-artifact@v4
         with:
-          name: layeredfs-runtime-v5-standin
+          name: layeredfs-runtime-v6-standin
           path: artifact/
           if-no-files-found: error
 
@@ -202,9 +203,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="diagnostics-runtime-v5-${GITHUB_SHA:0:12}"
+          tag="diagnostics-runtime-v6-${GITHUB_SHA:0:12}"
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "Runtime diagnostic V5 (${GITHUB_SHA:0:12})" --notes "Experimental stand-in module. Hardware testing pending. Not a production release."
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "Runtime diagnostic V6 (${GITHUB_SHA:0:12})" --notes "Experimental stand-in module. Hardware testing pending. Not a production release."
           fi
           gh release upload "$tag" artifact/standin.nso artifact/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
           printf 'Direct NSO: https://github.com/%s/releases/download/%s/standin.nso\n' "$GITHUB_REPOSITORY" "$tag" >> "$GITHUB_STEP_SUMMARY"
