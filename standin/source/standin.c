@@ -369,6 +369,16 @@ static u32 standinAnswer(u8* m, u32 h) {
 }
 
 static void saveAnswerPlain(u8* m, u32 result, u32 session);
+// The cache storages the game asked AM to create, by index: their sizes, for fsp-srv's GetCacheStorageSize.
+static int save_state;  // (below, with the saves)
+static void saveTake(void);
+static void saveGive(void);
+#define CACHE_MOST 8
+static struct {
+    u16 index;
+    u8 used;
+    s64 size, journal;
+} cache_made[CACHE_MOST];
 static void saveAnswerDomain(u8* m, u32 result, const u8* raw, u32 raw_size, u32 object);
 
 /// A request sent to the kernel. When it asked SM for a service (in either
@@ -395,6 +405,9 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     const u32 object = q && q - m >= 16 && (q[-16] == 1) ? rd32(q - 12) : 0;
     // (a save asked for, OpenSaveDataFileSystem or its read-only form: the program of its attribute, after the space's 8 bytes)
     const u64 save_program = q && (cmd == 51 || cmd == 53) && q + 16 + 0x48 <= m + 0x100 ? ((u64)rd32(q + 24) | (u64)rd32(q + 28) << 32) : 0;
+    u32 raw_in[6] = {0};  // (the request's first words: the answer takes their place)
+    if (q && q + 16 + sizeof raw_in <= m + 0x100)
+        for (u32 k = 0; k < 6; k++) raw_in[k] = rd32(q + 16 + 4 * k);
     const u32 rc = user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
     if (rc) return rc;
     const u8* answer = payload(m, "SFCO");
@@ -423,6 +436,51 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
         if (object) saveAnswerDomain(m, 0, none, 4, 0);
         else saveAnswerPlain(m, 0, 0), put32(m + 4, 7);  // (the count of statistics after the result: 0)
         logSay("  answered instead: done, no play statistics\n");
+        logFlush();
+        return rc;
+    }
+    // A game may keep a cache storage, a second kind of saved data that it creates through AM (IApplicationFunctions'
+    // CreateCacheStorage, 27: an index, then its size and its journal's) and mounts as a save of type Cache. The system sizes
+    // it by the running title's control data: run in another title's place that declares none, AM refuses it with a file
+    // system result (2002-6069) and a game that needs it ends (Cyberpunk 2077 as it opens the user's saves). With the saves
+    // served from the card it is served there too (saveAsked): answered here as created, on the console's storage (1), with
+    // nothing more needed, and its sizes kept for GetCacheStorageSize.
+    if (save_state == 1 && q && cmd == 27 && (said & 0x1FF) == 2) {
+        const u16 index = (u16)raw_in[0];
+        saveTake();
+        int at = -1;
+        for (int k = 0; k < CACHE_MOST; k++)
+            if (cache_made[k].used && cache_made[k].index == index) at = k;
+        for (int k = 0; k < CACHE_MOST && at < 0; k++)
+            if (!cache_made[k].used) at = k;
+        if (at >= 0) {
+            cache_made[at].used = 1, cache_made[at].index = index;
+            cache_made[at].size = (s64)((u64)raw_in[2] | (u64)raw_in[3] << 32);
+            cache_made[at].journal = (s64)((u64)raw_in[4] | (u64)raw_in[5] << 32);
+        }
+        saveGive();
+        static const u8 made[16] = {1};  // (the target media, 1: the console's own storage; then the size still needed: 0)
+        if (object) saveAnswerDomain(m, 0, made, sizeof made, 0);
+        else saveAnswerPlain(m, 0, 0), put32(m + 4, 10), put32(m + 32, 1);
+        logSay("  answered instead: cache storage "), logHex(index), logSay(" made, on the card\n");
+        logFlush();
+        return rc;
+    }
+    // And fsp-srv's GetCacheStorageSize (34, an index): the system knows none for the title. The sizes the game created it
+    // with, or as much as a game could ask (2 GB of data and as much of journal), as the game loader answers.
+    if (save_state == 1 && q && cmd == 34 && (said & 0x1FF) == 2) {
+        const u16 index = (u16)raw_in[0];
+        s64 sizes[2] = {0x80000000ll, 0x80000000ll};
+        saveTake();
+        for (int k = 0; k < CACHE_MOST; k++)
+            if (cache_made[k].used && cache_made[k].index == index) sizes[0] = cache_made[k].size, sizes[1] = cache_made[k].journal;
+        saveGive();
+        if (object) saveAnswerDomain(m, 0, (const u8*)sizes, sizeof sizes, 0);
+        else {
+            saveAnswerPlain(m, 0, 0), put32(m + 4, 10);
+            for (u32 k = 0; k < sizeof sizes; k++) m[32 + k] = ((const u8*)sizes)[k];
+        }
+        logSay("  answered instead: cache storage "), logHex(index), logSay("'s size\n");
         logFlush();
         return rc;
     }
@@ -520,7 +578,7 @@ __attribute__((used, visibility("hidden"))) volatile struct {
 #define SAVE_HANDLE(h) (((u32)(h) & 0xF0000000u) == 0x50000000u)
 #define SAVE_OBJECT(id) (((u32)(id) & 0xFFFF0000u) == 0x4E580000u)
 #define SAVE_SLOTS 192
-#define SAVE_USERS 8
+#define SAVE_USERS 16
 #define SAVE_NONE 0x7D402u  // 2002-1002, the file system's "not there"
 #define SFCI 0x49434653u
 #define SFCO 0x4F434653u
@@ -532,13 +590,14 @@ static struct {
 } save_slots[SAVE_SLOTS];
 static struct {
     u64 lo, hi;
+    int cache;           // a cache storage's index; -1: a user's save or the device's
     u8 ready;            // its folder is on the card
     char prefix[0x230];  // "<dir>/<user id>"
 } save_users[SAVE_USERS];
 static u32 save_user_count;
 static Handle save_sd;  // the SD card's file system
 static int sd_open;     // save_sd is open (for the saves, the added content, or both)
-static int save_state;  // 0: no folder set; 1: served; 2: a folder set, and the card not reached
+// save_state (declared above, for sendReal) 0: no folder set; 1: served; 2: a folder set, and the card not reached
 static u8 save_lock;
 
 static void saveTake(void) {
@@ -564,31 +623,43 @@ __attribute__((noinline)) static Result saveMkdir(const char* path) {
 /// The user's folder: its place in save_users, or -1. Made on the card; a
 /// folder that can't be made isn't served (and is tried again when asked).
 /// No user (0, 0): the game's device save, the one of every user on the
-/// console, in "<dir>/device".
-static int saveUser(u64 lo, u64 hi) {
+/// console, in "<dir>/device". A cache storage (cache, its index; else -1): in
+/// "<dir>/cache/<index, four hex digits>".
+static int saveUser(u64 lo, u64 hi, int cache) {
     saveTake();
     int at = -1;
     for (u32 k = 0; k < save_user_count; k++)
-        if (save_users[k].lo == lo && save_users[k].hi == hi) at = (int)k;
+        if (save_users[k].lo == lo && save_users[k].hi == hi && save_users[k].cache == cache) at = (int)k;
     if (at < 0 && save_user_count < SAVE_USERS) {
         at = (int)save_user_count++;
         char* p = save_users[at].prefix;
         u32 n = 0;
         for (; standinSaves.dir[n] && n < sizeof standinSaves.dir - 1; n++) p[n] = standinSaves.dir[n];
         p[n++] = '/';
-        if (!(lo | hi)) {
+        if (cache >= 0) {
+            for (const char* s = "cache/"; *s; s++) p[n++] = *s;
+            for (int shift = 12; shift >= 0; shift -= 4) p[n++] = "0123456789abcdef"[(cache >> shift) & 15];
+        } else if (!(lo | hi)) {
             for (const char* s = "device"; *s; s++) p[n++] = *s;
         } else {
             for (int half = 0; half < 2; half++)
                 for (int shift = 60; shift >= 0; shift -= 4) p[n++] = "0123456789abcdef"[((half ? lo : hi) >> shift) & 15];
         }
         p[n] = 0;
-        save_users[at].lo = lo, save_users[at].hi = hi, save_users[at].ready = 0;
+        save_users[at].lo = lo, save_users[at].hi = hi, save_users[at].cache = cache, save_users[at].ready = 0;
     }
     const int ready = at >= 0 && save_users[at].ready;
     saveGive();
     if (at < 0) return -1;
     if (!ready) {
+        if (cache >= 0) {  // (its parent first, "<dir>/cache")
+            char parent[0x230];
+            u32 n = 0;
+            for (; save_users[at].prefix[n]; n++) parent[n] = save_users[at].prefix[n];
+            parent[n - 5] = 0;
+            const Result rc = saveMkdir(parent);
+            if (R_FAILED(rc) && rc != 0x402) return -1;
+        }
         const Result rc = saveMkdir(save_users[at].prefix);
         if (R_FAILED(rc) && rc != 0x402) return -1;
         save_users[at].ready = 1;
@@ -668,13 +739,19 @@ static void saveAnswerDomain(u8* m, u32 result, const u8* raw, u32 raw_size, u32
 /// and a title without the device save's permission has the system refuse the
 /// game its own (2002-6400, the SDK then ends the game). From the card the
 /// permission isn't asked, and the title's own device save isn't touched.)
-static int saveAsked(const u8* raw, u64* lo, u64* hi) {
+/// A cache storage (its kind 5, with no user, its index at 0x22; on the console's
+/// storage, space 1, or the SD card's, 4): served from "<dir>/cache/<index>",
+/// *cache its index (else -1). It is created through AM (sendReal).
+static int saveAsked(const u8* raw, u64* lo, u64* hi, int* cache) {
     const u8* attr = raw + 8;
     const u64 program = rd64(attr);
     *lo = rd64(attr + 8), *hi = rd64(attr + 16);
-    const int account = attr[0x20] == 1 && (*lo | *hi);
-    const int device = attr[0x20] == 3 && !(*lo | *hi);
-    return raw[0] == 1 && (account || device) && !attr[0x21] && !attr[0x22] && !attr[0x23] &&
+    const u32 index = attr[0x22] | (u32)attr[0x23] << 8;
+    const int account = attr[0x20] == 1 && (*lo | *hi) && !index;
+    const int device = attr[0x20] == 3 && !(*lo | *hi) && !index;
+    const int cached = attr[0x20] == 5 && !(*lo | *hi);
+    *cache = cached ? (int)index : -1;
+    return (raw[0] == 1 || (cached && raw[0] == 4)) && (account || device || cached) && !attr[0x21] &&
            (!program || !standinSaves.title || program == standinSaves.title);
 }
 
@@ -1001,6 +1078,7 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
     // (a request to open a save brings nothing but its numbers: no buffer, no handle, no process id)
     const int bare = !(rd32(m) >> 16) && !(rd32(m + 4) >> 31);
     u64 lo, hi;
+    int cache;
     if (rd32(d) == SFCI) {  // no domain
         const u32 cmd = rd32(d + 8);
         if (cmd == 202 && bare && d + 32 <= end && aocCount()) {  // OpenDataStorageByDataId: the kind, then the id
@@ -1012,8 +1090,8 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
             return 1;
         }
         if (!save_state) return 0;
-        if ((cmd != 51 && cmd != 53) || !bare || d + 16 + 0x48 > end || d + 16 + 0x48 + 16 < end || !saveAsked(d + 16, &lo, &hi)) return 0;
-        const int user = save_state == 1 ? saveUser(lo, hi) : -1;
+        if ((cmd != 51 && cmd != 53) || !bare || d + 16 + 0x48 > end || d + 16 + 0x48 + 16 < end || !saveAsked(d + 16, &lo, &hi, &cache)) return 0;
+        const int user = save_state == 1 ? saveUser(lo, hi, cache) : -1;
         const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
         if (slot < 0) saveAnswerPlain(m, SAVE_NONE, 0);
         else saveAnswerPlain(m, 0, 0x50000000u | (u32)slot);
@@ -1053,8 +1131,8 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
     }
     if (!save_state) return 0;
     // (in a domain: no object brought, and the header's own count of what follows it: the request's 16 bytes and the 0x48)
-    if ((cmd != 51 && cmd != 53) || !bare || d[1] || (d[2] | d[3] << 8) != 0x58 || d + 32 + 0x48 > end || !saveAsked(d + 32, &lo, &hi)) return 0;
-    const int user = save_state == 1 ? saveUser(lo, hi) : -1;
+    if ((cmd != 51 && cmd != 53) || !bare || d[1] || (d[2] | d[3] << 8) != 0x58 || d + 32 + 0x48 > end || !saveAsked(d + 32, &lo, &hi, &cache)) return 0;
+    const int user = save_state == 1 ? saveUser(lo, hi, cache) : -1;
     const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
     if (slot < 0) saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
     else saveAnswerDomain(m, 0, 0, 0, 0x4E580000u | (u32)slot);
