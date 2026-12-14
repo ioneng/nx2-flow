@@ -382,7 +382,11 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     if (!q && type == 17) {  // TIPC: sm's GetServiceHandle, the name at the eighth byte
         asks = 1;
         for (u32 k = 0; k < 8; k++) name[k] = (char)m[8 + k];
-    } else if (q && (type == 4 || type == 6) && rd32(q + 8) == 1 && q + 24 <= m + 0x100) {
+    } else if (q && (type == 4 || type == 6) && rd32(q + 8) == 1 && q + 24 <= m + 0x100 && rd32(q + 16) != 0x49434653 &&
+               rd32(q + 16) != 0x4F434653) {
+        // (SM's GetServiceHandle: the name after the header. A command 1 of another service, with nothing after its header,
+        // left the message buffer's old bytes there: an earlier message's "SFCI" or "SFCO", taken for a name and told of a
+        // hundred times in a run of Pokémon Pokopia. No service is named so.)
         asks = 1;
         for (u32 k = 0; k < 8; k++) name[k] = (char)q[16 + k];
     }
