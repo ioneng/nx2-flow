@@ -389,6 +389,8 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     // (the request's command and domain object, kept for the log: the answer takes the message's place)
     const u32 cmd = q ? rd32(q + 8) : type >= 16 ? type - 16 : ~0u;
     const u32 object = q && q - m >= 16 && (q[-16] == 1) ? rd32(q - 12) : 0;
+    // (a save asked for, OpenSaveDataFileSystem or its read-only form: the program of its attribute, after the space's 8 bytes)
+    const u64 save_program = q && (cmd == 51 || cmd == 53) && q + 16 + 0x48 <= m + 0x100 ? ((u64)rd32(q + 24) | (u64)rd32(q + 28) << 32) : 0;
     const u32 rc = user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
     if (rc) return rc;
     const u8* answer = payload(m, "SFCO");
@@ -417,6 +419,18 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
         if (object) saveAnswerDomain(m, 0, none, 4, 0);
         else saveAnswerPlain(m, 0, 0), put32(m + 4, 7);  // (the count of statistics after the result: 0)
         logSay("  answered instead: done, no play statistics\n");
+        logFlush();
+        return rc;
+    }
+    // A game may open the saves of other programs, its main.npdm's list (Pokémon Pokopia: thirteen Pokémon games, read-only,
+    // for what the user did in them). Run in another title's place it has that title's permissions, and the system refuses
+    // the save of a program it isn't permitted (2002-6400), where it says "not there" (2002-1002) of the ones the user hasn't
+    // played: a game that doesn't expect the refusal ends. Answered instead as for a game never played: not there. (Only the
+    // system's refusal is changed: what it permits, the game's own saves among them, is as it answered.)
+    if ((said & 0x3FFFFF) == 0x320002 && save_program) {
+        if (object) saveAnswerDomain(m, 0x7D402u, 0, 0, 0);  // (2002-1002, SAVE_NONE below)
+        else saveAnswerPlain(m, 0x7D402u, 0);
+        logSay("  another program's save ("), logHex(save_program), logSay("): answered instead: not there\n");
         logFlush();
         return rc;
     }
