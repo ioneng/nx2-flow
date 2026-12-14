@@ -1430,6 +1430,17 @@ int lfs_launch(const LfsGame *g, char *msg, size_t size) {
         result = 1;
         goto end;
     }
+    // OOT with SD-backed saves needs the normal HOME launch context.
+    // Leave the staged replacement and its restore record in place.
+    if (g->title == 0x0400486024dec000ULL &&
+        donor == 0x0400e88025b1a000ULL && saves_on_card) {
+        say("OOT: staged for HOME launch; automatic restart skipped\n");
+        snprintf(msg, size, "%s is ready in place of %s. Press HOME, close the running software with X, then start %s "
+                 "without holding R. Select your usual user if asked. To restore the original title, open nx2-flow again.",
+                 g->name, dname, dname);
+        result = 1;
+        goto end;
+    }
     Result rc;
     if (folder_of(donor) == folder_of(host)) {
         rc = appletRestartProgram(NULL, 0);
