@@ -12,7 +12,7 @@ def replace(old, new):
 
 replace("// Binary trace v5:", "// Binary trace v6:")
 replace("/nx2/standin-runtime-v5.bin", "/nx2/standin-runtime-v6.bin")
-replace("const u64 header[8] = {5, trace_counts[0]", "const u64 header[8] = {6, trace_counts[0]}")
+replace("const u64 header[8] = {5, trace_counts[0]", "const u64 header[8] = {6, trace_counts[0]")
 # Do not wait on the SD writer for routine samples. Give panic records and
 # errors more bounded retries, while keeping the original syscall semantics.
 replace("    const int critical = phase != 4;\n    u32 tries = 0;",
