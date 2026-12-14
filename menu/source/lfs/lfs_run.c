@@ -1003,7 +1003,15 @@ static int move_in(u64 folder_id, u64 donor, FlowState *s) {
     // removes it (stand_in_out))
     char ex[300];
     snprintf(ex, sizeof ex, "%s/exefs", at);
-    if (G->whole && game_srs_known && is_dir(ex)) {
+    // Isolated diagnostic: match the successful Direct session's system resources.
+    // Apply only to OOT running over Star Fox; leave every other title unchanged.
+    lfs_srs_forced = G->title == 0x0400486024dec000ULL &&
+                     donor == 0x0400e88025b1a000ULL ? (16u << 20) : 0;
+    const u32 staged_srs = lfs_srs_forced ? lfs_srs_forced : game_srs;
+    if (lfs_srs_forced)
+        say("DIAGNOSTIC: system resource target %u KB (game requests %u KB)\n",
+            (unsigned)(staged_srs >> 10), (unsigned)(game_srs >> 10));
+    if (G->whole && (game_srs_known || lfs_srs_forced) && is_dir(ex)) {
         DIR *d = opendir(ex);
         if (d) {
             struct dirent *e;
@@ -1013,9 +1021,10 @@ static int move_in(u64 folder_id, u64 donor, FlowState *s) {
             closedir(d);
         }
         char name[400];
-        snprintf(name, sizeof name, "%s/main.npdm.srs.%08x", ex, (unsigned)game_srs);
+        snprintf(name, sizeof name, "%s/main.npdm.srs.%08x", ex, (unsigned)staged_srs);
         FILE *mark = fopen(name, "w");
-        if (mark && !fclose(mark)) say("main.npdm's system resource size: the game's own, %u KB (served by the modified kaiHEN)\n", (unsigned)(game_srs >> 10));
+        if (mark && !fclose(mark)) say("main.npdm's system resource size: %s, %u KB (served by the modified kaiHEN)\n",
+                                     lfs_srs_forced ? "diagnostic override" : "the game's own", (unsigned)(staged_srs >> 10));
         else say("main.npdm's system resource size couldn't be set: the title's own is used\n");
     }
     // (kaiHEN 20261201's name for the whole-RomFS mark, romfs.replace: made anew in the title's place; put back takes it out)
@@ -1418,6 +1427,17 @@ int lfs_launch(const LfsGame *g, char *msg, size_t size) {
         snprintf(msg, size, "%s is staged in place of %s. 1) Close this title (HOME, then X) before removing any game card. 2) Insert the "
                  "%s game card (or download it). 3) Start %s from HOME to launch %s (or reopen nx2-flow to undo).",
                  g->name, dname, dname, dname, g->name);
+        result = 1;
+        goto end;
+    }
+    // OOT with SD-backed saves needs the normal HOME launch context.
+    // Leave the staged replacement and its restore record in place.
+    if (g->title == 0x0400486024dec000ULL &&
+        donor == 0x0400e88025b1a000ULL && saves_on_card) {
+        say("OOT: staged for HOME launch; automatic restart skipped\n");
+        snprintf(msg, size, "%s is ready in place of %s. Press HOME, close the running software with X, then start %s "
+                 "without holding R. Select your usual user if asked. To restore the original title, open nx2-flow again.",
+                 g->name, dname, dname);
         result = 1;
         goto end;
     }

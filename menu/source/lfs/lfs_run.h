@@ -77,7 +77,7 @@ typedef struct {
 int lfs_preview(const LfsGame* g, LfsPreview* out);
 
 /// Starts a game. 0: the system is starting the title: the menu is to end now, at once (svcExitProcess). 1: set up, and the
-/// title can't be started from here (its game card isn't in): `msg` says what to do. 2: not started: the title's save is
+/// title is to be started from HOME (manual launch or its game card isn't in): `msg` says what to do. 2: not started: the title's save is
 /// smaller than the game's, or the game's size isn't known (`msg` says so; with `warned` set, it is started all the same). 3: a 32-bit game, and the title's kind
 /// can't be read (`msg`; with `bits_ok`, it is started all the same). 4: the title doesn't allow services the game uses (`msg`;
 /// with `svc_ok`, it is started all the same). -1: nothing done, `msg` says why.
