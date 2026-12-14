@@ -563,7 +563,7 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
 // told from each request, and both are served.
 //
 // The game's device save is served the same way, from "<dir>/device" (saveAsked).
-// Other save data (cache, BCAT, temporary, another program's) and
+// Cache and temporary storage are served too (saveAsked). Other save data (BCAT, another program's) and
 // everything else go to fsp-srv as before. The tool no longer swaps the
 // saves when it sets a folder, so the module must not let the game reach the
 // title's own: when a folder is set and the SDK's calls couldn't be patched,
@@ -579,6 +579,7 @@ __attribute__((used, visibility("hidden"))) volatile struct {
 #define SAVE_OBJECT(id) (((u32)(id) & 0xFFFF0000u) == 0x4E580000u)
 #define SAVE_SLOTS 192
 #define SAVE_USERS 16
+#define SAVE_TEMPORARY (-2)  // (saveUser's cache for the temporary storage)
 #define SAVE_NONE 0x7D402u  // 2002-1002, the file system's "not there"
 #define SFCI 0x49434653u
 #define SFCO 0x4F434653u
@@ -636,7 +637,9 @@ static int saveUser(u64 lo, u64 hi, int cache) {
         u32 n = 0;
         for (; standinSaves.dir[n] && n < sizeof standinSaves.dir - 1; n++) p[n] = standinSaves.dir[n];
         p[n++] = '/';
-        if (cache >= 0) {
+        if (cache == SAVE_TEMPORARY) {
+            for (const char* s = "temporary"; *s; s++) p[n++] = *s;
+        } else if (cache >= 0) {
             for (const char* s = "cache/"; *s; s++) p[n++] = *s;
             for (int shift = 12; shift >= 0; shift -= 4) p[n++] = "0123456789abcdef"[(cache >> shift) & 15];
         } else if (!(lo | hi)) {
@@ -742,6 +745,11 @@ static void saveAnswerDomain(u8* m, u32 result, const u8* raw, u32 raw_size, u32
 /// A cache storage (its kind 5, with no user, its index at 0x22; on the console's
 /// storage, space 1, or the SD card's, 4): served from "<dir>/cache/<index>",
 /// *cache its index (else -1). It is created through AM (sendReal).
+/// The temporary storage (its kind 4, in space 3, with no user and no index):
+/// served from "<dir>/temporary", *cache SAVE_TEMPORARY. The system makes it
+/// from the running title's control data, so in another title's place it may
+/// not be there (2002-1002, and the game ends). Unlike the console's, it is
+/// kept between starts.
 static int saveAsked(const u8* raw, u64* lo, u64* hi, int* cache) {
     const u8* attr = raw + 8;
     const u64 program = rd64(attr);
@@ -750,8 +758,10 @@ static int saveAsked(const u8* raw, u64* lo, u64* hi, int* cache) {
     const int account = attr[0x20] == 1 && (*lo | *hi) && !index;
     const int device = attr[0x20] == 3 && !(*lo | *hi) && !index;
     const int cached = attr[0x20] == 5 && !(*lo | *hi);
-    *cache = cached ? (int)index : -1;
-    return (raw[0] == 1 || (cached && raw[0] == 4)) && (account || device || cached) && !attr[0x21] &&
+    // (the game's temporary storage: kind 4, space 3, no user, no index; *cache SAVE_TEMPORARY)
+    const int temporary = attr[0x20] == 4 && !(*lo | *hi) && !index && !rd64(attr + 24);
+    *cache = cached ? (int)index : temporary ? SAVE_TEMPORARY : -1;
+    return (raw[0] == 1 || (cached && raw[0] == 4) || (temporary && raw[0] == 3)) && (account || device || cached || temporary) && !attr[0x21] &&
            (!program || !standinSaves.title || program == standinSaves.title);
 }
 
